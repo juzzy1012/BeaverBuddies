@@ -35,25 +35,32 @@ namespace BeaverBuddies.IO
 
         private static ReplayEvent ToEvent(JObject obj)
         {
-            //Plugin.Log($"Recieving {obj}");
-            try
-            {
-                return JsonSettings.Deserialize<ReplayEvent>(obj.ToString());
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log(ex.ToString());
-            }
-            return null;
+            ReplayEvent replayEvent = JsonSettings.Deserialize<ReplayEvent>(obj.ToString());
+            if (replayEvent == null)
+                throw new InvalidOperationException(
+                    "The received event type is unsupported or could not be deserialized.");
+            return replayEvent;
         }
 
         public List<ReplayEvent> ReadEvents(int ticksSinceLoad)
         {
             if (NetBase == null) return new List<ReplayEvent>();
-            return NetBase.ReadEvents(ticksSinceLoad)
-                .Select(ToEvent)
-                .Where(e => e != null)
-                .ToList();
+            try
+            {
+                return NetBase.ReadEvents(ticksSinceLoad)
+                    .Select(ToEvent)
+                    .ToList();
+            }
+            catch (Exception exception)
+            {
+                string reason = "A deterministic multiplayer event was invalid: " +
+                    exception.GetBaseException().Message;
+                Plugin.LogError(reason);
+                // Dropping even one authoritative event guarantees divergence.
+                // End the epoch so the reconnect/rehost path can recover it.
+                NetBase.AbortProtocol(reason);
+                return new List<ReplayEvent>();
+            }
         }
 
         public virtual void WriteEvents(params ReplayEvent[] events)

@@ -41,7 +41,9 @@ namespace BeaverBuddies.IO
 
             TryRegisterSteamPacketReceiver(socket);
 
-            NetBase = new TimberClient(socket);
+            NetBase = new TimberClient(
+                socket,
+                buildFingerprint: MultiplayerCompatibility.CreateBuildFingerprint());
             NetBase.OnMapReceived += mapReceivedCallback;
             mapTransferStartedCallback = mapLength => onMapTransferStarted(mapLength);
             NetBase.OnMapTransferStarted += mapTransferStartedCallback;

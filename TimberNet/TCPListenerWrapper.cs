@@ -15,9 +15,20 @@ namespace TimberNet
 
         public TCPListenerWrapper(int port)
         {
-            // Listen on IPv6 and IPv4
-            listener = new TcpListener(IPAddress.IPv6Any, port);
-            listener.Server.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, false);
+            // Prefer one dual-mode socket, but retain direct-connect TCP on
+            // platforms where IPv6 is unavailable instead of failing before the
+            // multi-transport fallback can even start.
+            try
+            {
+                listener = new TcpListener(IPAddress.IPv6Any, port);
+                listener.Server.SetSocketOption(
+                    SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, false);
+            }
+            catch (Exception exception) when (
+                exception is SocketException || exception is NotSupportedException)
+            {
+                listener = new TcpListener(IPAddress.Any, port);
+            }
         }
 
         public ISocketStream AcceptClient()

@@ -70,6 +70,7 @@ namespace BeaverBuddies
             // This will be called if the player exits to the main menu,
             // so it's best to reset everything.
             SingletonManager.Reset();
+            ClientConnectionService.CancelPendingReconnect();
             EventIO.Reset();
 
             Plugin.Log($"Registering Main Menu Services");
@@ -119,6 +120,7 @@ namespace BeaverBuddies
 
             // apply each advanced monomod patch manually.
             GameSaverSavePatcher.Install();
+            Fixes.DistrictPlacementDiagnostics.Install(harmony);
             TimeTimePatcher.Install();
 
             Log(UnityEngine.Application.consoleLogPath);

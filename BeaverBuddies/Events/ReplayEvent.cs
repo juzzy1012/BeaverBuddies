@@ -88,7 +88,19 @@ namespace BeaverBuddies.Events
 
         protected BuildingSpec GetBuilding(IReplayContext context, string buildingName)
         {
-            var result = context.GetSingleton<BuildingService>().GetBuildingTemplate(buildingName);
+            BuildingSpec result;
+            try
+            {
+                result = context.GetSingleton<BuildingService>()
+                    .GetBuildingTemplate(buildingName);
+            }
+            catch (ArgumentException)
+            {
+                // GetBuildingTemplate throws for an unknown name. Report it and
+                // let each caller decide, because an unknown building is fatal
+                // for a placement but harmless for an unlock.
+                result = null;
+            }
             if (result == null)
             {
                 Plugin.LogWarning($"Could not find building prefab: {buildingName}");

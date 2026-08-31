@@ -90,10 +90,12 @@ namespace BeaverBuddies
 
         private List<object> singletons = new();
 
-        // TODO: I believe that this could be a non-static variable
-        // set at initialization time, which would prevent accidentally
-        // accessing a new game's event IO.
-        private EventIO io => EventIO.Get();
+        // Bind this scene to the synchronization epoch that created it. During
+        // coordinated rehosting EventIO is replaced before the old scene is
+        // destroyed; resolving it dynamically allowed old-scene events to leak
+        // into the replacement epoch.
+        private readonly EventIO sessionIO;
+        private EventIO io => sessionIO;
 
         private int __ticksSinceLoad = 0;
         private int ticksSinceLoad 
@@ -144,7 +146,8 @@ namespace BeaverBuddies
         private bool isReset = false;
         private bool coordinatedRehostStarted = false;
 
-        private bool CanAct => io != null && !isReset && !IsDesynced;
+        private bool CanAct => io != null && ReferenceEquals(EventIO.Get(), sessionIO) &&
+            !isReset && !IsDesynced;
 
         public static bool IsReplayingEvents { get; private set; } = false;
 
@@ -157,6 +160,13 @@ namespace BeaverBuddies
             IsReplayingEvents = false;
             isReset = true;
             coordinatedRehostStarted = false;
+            // These accumulate across every tick and are statics, so without
+            // this they survive a rehost. Two peers that ticked a different
+            // number of times before the reload then stay permanently offset,
+            // which makes the logged Order/Move hashes useless for comparing
+            // the peers afterwards.
+            TEBPatcher.SetHashes(0, 0);
+            FloodgateSetHeightPatcher.ClearRequestedHeights();
         }
 
         public ReplayService(
@@ -193,6 +203,7 @@ namespace BeaverBuddies
             AutomationResetter automationResetter
         )
         {
+            sessionIO = EventIO.Get();
             //_tickWathcerService = AddSingleton(tickWathcerService);
             _eventBus = AddSingleton(eventBus);
             _speedManager = AddSingleton(speedManager);
@@ -311,46 +322,45 @@ namespace BeaverBuddies
                 Plugin.LogWarning($"Warning, replaying events when bucket != 0: {_tickingService.NextBucket}");
             }
 
-            // Start with any events received from connected users
-            List<ReplayEvent> eventsToReplay = ReadEventsFromIO(TicksSinceLoad);
-            // Then add any from this user that have been deferred
-            while (eventsToPlay.TryDequeue(out ReplayEvent replayEvent))
-            {
-                replayEvent.ticksSinceLoad = ticksSinceLoad;
-                eventsToReplay.Add(replayEvent);
-            }
-
-            int currentTick = ticksSinceLoad;
             IsReplayingEvents = true;
-            for (int i = 0; i < eventsToReplay.Count; i++)
+            try
             {
-                ReplayEvent replayEvent = eventsToReplay[i];
-                int eventTime = replayEvent.ticksSinceLoad;
-                if (eventTime > currentTick)
-                    break;
-                if (eventTime < currentTick)
+                // Start with any events received from connected users.
+                List<ReplayEvent> eventsToReplay = ReadEventsFromIO(TicksSinceLoad);
+                while (eventsToPlay.TryDequeue(out ReplayEvent replayEvent))
                 {
-                    Plugin.LogWarning($"Event past time: {eventTime} < {currentTick}");
+                    replayEvent.ticksSinceLoad = ticksSinceLoad;
+                    eventsToReplay.Add(replayEvent);
                 }
-                //Plugin.Log($"Replaying event [{replayEvent.ticksSinceLoad}]: {replayEvent.type}");
-                
-                // If this event was played (e.g. on the server) and recorded a 
-                // random state, make sure we're in the same state.
-                // Skip if we're in Debug mode, since we'll get more details
-                // if we look at the full trace.
-                if (!Settings.Debug && replayEvent.randomS0Before != null)
+
+                int currentTick = ticksSinceLoad;
+                for (int i = 0; i < eventsToReplay.Count; i++)
                 {
-                    int s0 = UnityEngine.Random.state.s0;
-                    int randomS0Before = (int)replayEvent.randomS0Before;
-                    if (s0 != randomS0Before)
-                    {
-                        Plugin.LogWarning($"Random state mismatch: {s0:X8} != {randomS0Before:X8}");
-                        HandleDesync();
+                    ReplayEvent replayEvent = eventsToReplay[i] ??
+                        throw new InvalidOperationException("Replay event was null.");
+                    int eventTime = replayEvent.ticksSinceLoad;
+                    if (eventTime > currentTick)
                         break;
+                    if (eventTime < currentTick)
+                    {
+                        Plugin.LogWarning($"Event past time: {eventTime} < {currentTick}");
                     }
-                }
-                try
-                {
+
+                    // The authoritative divergence check. It runs in every mode:
+                    // trace comparison is diagnostic only, so enabling tracing must
+                    // never take this check out of the loop.
+                    if (replayEvent.randomS0Before != null)
+                    {
+                        int s0 = UnityEngine.Random.state.s0;
+                        int randomS0Before = (int)replayEvent.randomS0Before;
+                        if (s0 != randomS0Before)
+                        {
+                            Plugin.LogWarning($"Random state mismatch: {s0:X8} != {randomS0Before:X8}");
+                            HandleDesync();
+                            break;
+                        }
+                    }
+
                     // For these events, make sure to record s0 beforehand
                     replayEvent.randomS0Before = UnityEngine.Random.state.s0;
                     replayEvent.Replay(this);
@@ -360,13 +370,19 @@ namespace BeaverBuddies
                     {
                         EnqueueEventForSending(replayEvent);
                     }
-                } catch (Exception e)
-                {
-                    Plugin.LogError($"Failed to replay event: {e}");
-                    Plugin.LogError(e.ToString());
                 }
             }
-            IsReplayingEvents = false;
+            catch (Exception exception)
+            {
+                // Dropping a deterministic event guarantees divergence. Enter
+                // the existing desync recovery path and terminate this epoch.
+                Plugin.LogError($"Failed to replay deterministic event: {exception}");
+                HandleDesync();
+            }
+            finally
+            {
+                IsReplayingEvents = false;
+            }
         }
 
         public void HandleDesync()

@@ -104,7 +104,7 @@ namespace BeaverBuddies.Connect
         }
 
         private static IEnumerator UpdateDialogBox(DialogBox box, ServerEventIO io, ILoc loc,
-            Action startWhenReady, int minimumReadyClients)
+            Action startWhenReady, int minimumReadyClients, Func<bool> isStartRequested)
         {
             var label = box._root.Q<Label>("Message");
             string baseMessage = loc.T("BeaverBuddies.Host.ConnectedClients");
@@ -123,10 +123,11 @@ namespace BeaverBuddies.Connect
                 }
                 label.text = content;
 
-                if (minimumReadyClients > 0 && io.AreAllClientsReady)
+                if ((minimumReadyClients > 0 || isStartRequested()) &&
+                    io.AreAllClientsReady)
                 {
-                    Plugin.Log($"All {minimumReadyClients} clients loaded the checkpoint; " +
-                        "resuming the host automatically");
+                    Plugin.Log("All connected clients loaded the checkpoint; " +
+                        "starting the host automatically");
                     startWhenReady();
                     yield break;
                 }
@@ -176,6 +177,7 @@ namespace BeaverBuddies.Connect
             var behavior = GetMonoBehaviour(sceneLoader._sceneLoader);
             Coroutine coroutine = null;
             bool isStarting = false;
+            bool startRequested = false;
 
             var socketListener = io.SocketListener;
             SteamListener steamListener = socketListener as SteamListener;
@@ -192,14 +194,25 @@ namespace BeaverBuddies.Connect
                 {
                     return;
                 }
-                isStarting = true;
+                startRequested = true;
 
-                if (allowMissingClients && minimumReadyClients > 0)
+                if (allowMissingClients && minimumReadyClients > 0 &&
+                    !io.AreAllClientsReady &&
+                    !io.TryAllowStartingWithReadyClients())
                 {
-                    // The normal button remains a deliberate escape hatch if a
-                    // previous participant has left during the coordinated reload.
-                    io.AllowStartingWithConnectedClients();
+                    // Keep the lobby alive. The coroutine will start as soon as
+                    // every currently connected client acknowledges SyncComplete.
+                    return;
                 }
+                // Seal the cohort under the same server lock used for client
+                // registration. A connection racing this point is therefore
+                // either wholly included or gets the coordinated-reload response.
+                if (!io.TrySealSession())
+                {
+                    Plugin.Log("Start requested; waiting for connected clients to finish loading");
+                    return;
+                }
+                isStarting = true;
                 if (coroutine != null)
                 {
                     behavior.StopCoroutine(coroutine);
@@ -220,7 +233,14 @@ namespace BeaverBuddies.Connect
                     {
                         behavior.StopCoroutine(coroutine);
                     }
-                    io.Close();
+                    if (ReferenceEquals(EventIO.Get(), io))
+                    {
+                        EventIO.Reset();
+                    }
+                    else
+                    {
+                        io.Close();
+                    }
                 });
             if (steamListener != null)
             {
@@ -233,7 +253,8 @@ namespace BeaverBuddies.Connect
 
             DialogBox box = boxCreator.Show();
             coroutine = behavior.StartCoroutine(UpdateDialogBox(
-                box, io, shower._loc, () => startGame(false), minimumReadyClients));
+                box, io, shower._loc, () => startGame(false), minimumReadyClients,
+                () => startRequested));
 
         }
     }

@@ -16,6 +16,8 @@ namespace BeaverBuddies.Steam
         private ConcurrentQueueWithWait<SteamSocket> joiningUsers = new ConcurrentQueueWithWait<SteamSocket>();
         private readonly CancellationTokenSource stopSource = new CancellationTokenSource();
         private SteamPacketListener steamPacketListener;
+        private int started;
+        private int stopped;
 
         public SteamListener()
         {
@@ -32,15 +34,28 @@ namespace BeaverBuddies.Steam
 
         public void Start()
         {
+            if (Volatile.Read(ref stopped) != 0)
+                throw new ObjectDisposedException(nameof(SteamListener));
+            if (Interlocked.CompareExchange(ref started, 1, 0) != 0)
+                return;
             if (steamPacketListener == null)
             {
+                Interlocked.Exchange(ref started, 0);
                 throw new InvalidOperationException("SteamPacketListener must be registered before starting the SteamListener.");
             }
-            Plugin.Log("SteamListener started...");
-            callbacks.Add(Callback<LobbyChatUpdate_t>.Create(OnLobbyChatUpdate));
-            callbacks.Add(Callback<LobbyCreated_t>.Create(OnLobbyCreated));
-            callbacks.Add(Callback<P2PSessionRequest_t>.Create(OnP2PSessionRequest));
-            SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, 8);
+            try
+            {
+                Plugin.Log("SteamListener started...");
+                callbacks.Add(Callback<LobbyChatUpdate_t>.Create(OnLobbyChatUpdate));
+                callbacks.Add(Callback<LobbyCreated_t>.Create(OnLobbyCreated));
+                callbacks.Add(Callback<P2PSessionRequest_t>.Create(OnP2PSessionRequest));
+                SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, 8);
+            }
+            catch
+            {
+                Stop();
+                throw;
+            }
         }
 
         private void OnLobbyCreated(LobbyCreated_t callback)
@@ -50,6 +65,11 @@ namespace BeaverBuddies.Steam
             {
                 // Lobby created successfully
                 LobbyID = new CSteamID(callback.m_ulSteamIDLobby);
+                if (Volatile.Read(ref stopped) != 0)
+                {
+                    SteamMatchmaking.LeaveLobby(LobbyID);
+                    return;
+                }
                 // Friend only is the default; invisible means invite-only.
                 var type = Settings.LobbyJoinable ? ELobbyType.k_ELobbyTypeFriendsOnly : ELobbyType.k_ELobbyTypeInvisible;
                 SteamMatchmaking.SetLobbyType(LobbyID, type);
@@ -64,6 +84,11 @@ namespace BeaverBuddies.Steam
 
         private void OnLobbyChatUpdate(LobbyChatUpdate_t callback)
         {
+            if (Volatile.Read(ref stopped) != 0 ||
+                callback.m_ulSteamIDLobby != LobbyID.m_SteamID)
+            {
+                return;
+            }
             Plugin.Log("Lobby chat update: " + callback.m_ulSteamIDLobby);
             if ((callback.m_rgfChatMemberStateChange & (uint)EChatMemberStateChange.k_EChatMemberStateChangeEntered) != 0)
             {
@@ -86,13 +111,19 @@ namespace BeaverBuddies.Steam
 
         private void OnP2PSessionRequest(P2PSessionRequest_t callback)
         {
-            SteamNetworking.AcceptP2PSessionWithUser(callback.m_steamIDRemote);
+            if (Volatile.Read(ref stopped) != 0)
+                return;
+            if (!SteamNetworking.AcceptP2PSessionWithUser(callback.m_steamIDRemote))
+            {
+                Plugin.LogWarning("Steam rejected an incoming peer session.");
+                return;
+            }
             AcceptUser(callback.m_steamIDRemote);
         }
 
         private void AcceptUser(CSteamID user)
         {
-            if (user == SteamUser.GetSteamID() ||
+            if (Volatile.Read(ref stopped) != 0 || user == SteamUser.GetSteamID() ||
                 steamPacketListener.HasConnectedSocket(user))
             {
                 return;
@@ -100,6 +131,11 @@ namespace BeaverBuddies.Steam
 
             var socket = new SteamSocket(user, true);
             socket.RegisterSteamPacketListener(steamPacketListener);
+            if (Volatile.Read(ref stopped) != 0)
+            {
+                socket.Close();
+                return;
+            }
             joiningUsers.Enqueue(socket);
         }
 
@@ -114,14 +150,19 @@ namespace BeaverBuddies.Steam
 
         public void Stop()
         {
+            if (Interlocked.Exchange(ref stopped, 1) != 0)
+                return;
             Plugin.Log("Stopping SteamListener...");
             stopSource.Cancel();
             steamPacketListener?.CloseAllSockets();
             SteamMatchmaking.LeaveLobby(LobbyID);
+            while (joiningUsers.TryDequeue(out SteamSocket queuedSocket))
+                queuedSocket.Close();
             foreach (IDisposable callback in callbacks)
             {
                 callback.Dispose();
             }
+            callbacks.Clear();
         }
 
         public void ShowInviteFriendsPanel()

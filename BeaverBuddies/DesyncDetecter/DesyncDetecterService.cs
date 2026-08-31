@@ -36,14 +36,17 @@ namespace BeaverBuddies.DesyncDetecter
 
         public override void Replay(IReplayContext context)
         {
-            // Diagnostic only: a trace divergence must never end the session.
-            // Trace batches are bucketed by whichever tick is current when the
-            // call happens, so a peer running a few ticks behind files the same
-            // Walker.FindPath or RNG trace under a neighbouring tick. That says
-            // nothing about game state. Divergence is decided by the
-            // authoritative random-state check in ReplayService.ReplayEvents.
-            DesyncDetecterService.VerifyTraces(
-                tick, traces, totalTraceCount, traceDigest);
+            // VerifyTraces returns false only once a divergence has survived the
+            // neighbouring-tick tolerance and the confirmation window, so a
+            // false result is a real desync - including ones the random-state
+            // check cannot see, such as the yielder candidate-order divergences.
+            // Enter recovery instead of continuing on divergent state.
+            if (!DesyncDetecterService.VerifyTraces(
+                    tick, traces, totalTraceCount, traceDigest))
+            {
+                var replayService = context.GetSingleton<ReplayService>();
+                replayService.HandleDesync();
+            }
         }
     }
 
@@ -90,11 +93,21 @@ namespace BeaverBuddies.DesyncDetecter
         private const int MaxSharedReportEntries = 50;
         private const int MaxRetainedDesyncTraceLength = 256 * 1024;
 
-        // Divergence no longer stops the session, so it can now recur on every
-        // tick. Only the client verifies traces, and a full report walks the
+        // Traces are bucketed by whichever tick is current when the traced code
+        // runs, so a peer can file identical gameplay under a neighbouring tick.
+        // A mismatch is therefore only believed once it fails to match those
+        // neighbouring batches (within this tick window) and then persists for
+        // ConfirmedDesyncThreshold consecutive ticks without a clean or rescued
+        // verification in between.
+        private const int NeighbourTickWindow = 2;
+        private const int ConfirmedDesyncThreshold = 3;
+
+        // Only the client verifies traces, and a full report walks the
         // retained history, rebuilds a large string and writes it through
-        // Unity's synchronous logger - far too expensive to repeat at tick rate.
-        // Report the first of a run in full, then summarise.
+        // Unity's synchronous logger - far too expensive to repeat at tick
+        // rate. Report the first of a run in full, then summarise. A confirmed
+        // divergence enters recovery, so reporting still has to work for
+        // single mismatches that never reach the confirmation threshold.
         private const int FullReportInterval = 200;
         private const int CleanTicksToResetReporting = 100;
 
@@ -108,6 +121,7 @@ namespace BeaverBuddies.DesyncDetecter
         private static string lastDesyncTrace;
         private static int divergentTickCount;
         private static int cleanTickStreak;
+        private static int unconfirmedDivergenceStreak;
 
         DesyncDetecterService()
         {
@@ -122,6 +136,7 @@ namespace BeaverBuddies.DesyncDetecter
                 lastDesyncTrace = null;
                 divergentTickCount = 0;
                 cleanTickStreak = 0;
+                unconfirmedDivergenceStreak = 0;
                 traces.Clear();
                 traces.Add(new BoundedTraceBuffer());
             }
@@ -297,6 +312,22 @@ namespace BeaverBuddies.DesyncDetecter
                         divergentTickCount = 0;
                         cleanTickStreak = 0;
                     }
+                    unconfirmedDivergenceStreak = 0;
+                    PruneHistoryLocked(index);
+                    return true;
+                }
+
+                // A neighbouring-tick match explains the mismatch as trace
+                // bucketing rather than divergent simulation, so it must not
+                // count toward - let alone trigger - desync recovery.
+                if (MatchesNeighbouringTickBatch(
+                        index, otherTraces, out int neighbourTick))
+                {
+                    unconfirmedDivergenceStreak = 0;
+                    Plugin.Log(
+                        $"Trace batch for tick {tick} matches local tick " +
+                        $"{neighbourTick}; treating it as tick-bucketing, " +
+                        "not a desync.");
                     PruneHistoryLocked(index);
                     return true;
                 }
@@ -323,9 +354,80 @@ namespace BeaverBuddies.DesyncDetecter
                 }
 
                 PruneHistoryLocked(index);
+                // Only a divergence that keeps failing the comparison tick
+                // after tick is a real desync; a bucketing artifact that the
+                // neighbouring-tick check cannot fully explain is transient
+                // and must not tear the session down on its own.
+                unconfirmedDivergenceStreak++;
+                if (unconfirmedDivergenceStreak < ConfirmedDesyncThreshold)
+                {
+                    Plugin.LogWarning(
+                        $"Trace divergence at tick {tick} is not yet confirmed " +
+                        $"({unconfirmedDivergenceStreak}/{ConfirmedDesyncThreshold} " +
+                        "consecutive ticks); recovery is deferred.");
+                    return true;
+                }
                 return false;
             }
         }
+
+        /// <summary>
+        /// Checks whether the incoming batch matches one of the neighbouring
+        /// local batches once each side's leading "Tick N started" marker is
+        /// ignored. A match means both peers traced identical gameplay but
+        /// bucketed it under different ticks, which is not a divergence.
+        /// Callers hold <see cref="traceLock"/>.
+        /// </summary>
+        private static bool MatchesNeighbouringTickBatch(
+            int index, List<Trace> otherTraces, out int neighbourTick)
+        {
+            for (int offset = -NeighbourTickWindow;
+                offset <= NeighbourTickWindow; offset++)
+            {
+                if (offset == 0)
+                    continue;
+                int neighbour = index + offset;
+                if (neighbour < 0 || neighbour >= traces.Count)
+                    continue;
+                IReadOnlyList<BoundedTraceEntry> neighbourEntries =
+                    traces[neighbour].Entries;
+                if (MessagesMatchIgnoringTickMarkers(neighbourEntries, otherTraces))
+                {
+                    neighbourTick = currentTick - (traces.Count - 1) + neighbour;
+                    return true;
+                }
+            }
+            neighbourTick = -1;
+            return false;
+        }
+
+        private static bool MessagesMatchIgnoringTickMarkers(
+            IReadOnlyList<BoundedTraceEntry> localEntries, List<Trace> otherTraces)
+        {
+            int localStart = localEntries.Count > 0 &&
+                IsTickStartMarker(localEntries[0].Message) ? 1 : 0;
+            int otherStart = otherTraces.Count > 0 &&
+                IsTickStartMarker(otherTraces[0].message) ? 1 : 0;
+            int localCount = localEntries.Count - localStart;
+            int otherCount = otherTraces.Count - otherStart;
+            if (localCount != otherCount)
+                return false;
+            for (int i = 0; i < localCount; i++)
+            {
+                if (!string.Equals(localEntries[localStart + i].Message,
+                        otherTraces[otherStart + i].message,
+                        StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsTickStartMarker(string message) =>
+            message != null &&
+            message.StartsWith("Tick ", StringComparison.Ordinal) &&
+            message.EndsWith(" started", StringComparison.Ordinal);
 
         /// <summary>
         /// Drops history the peers can no longer be comparing. Runs whether or

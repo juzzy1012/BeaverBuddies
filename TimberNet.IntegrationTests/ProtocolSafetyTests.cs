@@ -288,8 +288,8 @@ internal static class ProtocolSafetyTests
         int port = FindPort();
         byte[] map = Enumerable.Range(0, 256).Select(value => (byte)value).ToArray();
         using var server = NewServer(port, map, minimumReady: 1, initialization: true);
-        using var client = ConnectClient(port);
         server.Start();
+        using var client = ConnectClient(port);
         WaitForMap(context, client);
         client.NotifyLoaded();
         context.Eventually(() => server.AreAllClientsReady,

@@ -65,7 +65,8 @@ namespace BeaverBuddies.IO
                     SocketListener,
                     () => Task.FromResult(mapBytes),
                     CreateInitEvent(),
-                    minimumReadyClients
+                    minimumReadyClients,
+                    buildFingerprint: MultiplayerCompatibility.CreateBuildFingerprint()
                 );
 
                 NetBase.OnLog += Plugin.Log;
@@ -101,6 +102,11 @@ namespace BeaverBuddies.IO
             NetBase?.MarkGameStarted();
         }
 
+        public bool TrySealSession()
+        {
+            return NetBase != null && NetBase.TrySealSession();
+        }
+
         public void NotifySessionRestart()
         {
             NetBase?.NotifySessionRestart();
@@ -111,9 +117,9 @@ namespace BeaverBuddies.IO
             NetBase?.CancelSessionRestart();
         }
 
-        public void AllowStartingWithConnectedClients()
+        public bool TryAllowStartingWithReadyClients()
         {
-            NetBase?.AllowStartingWithConnectedClients();
+            return NetBase != null && NetBase.TryAllowStartingWithReadyClients();
         }
 
         private Func<JObject> CreateInitEvent()

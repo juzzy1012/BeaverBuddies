@@ -4,12 +4,35 @@ using System;
 using System.Collections.Generic;
 using Timberborn.Options;
 using Timberborn.OptionsGame;
+using Timberborn.TickSystem;
 using Timberborn.TimeSystem;
 using Timberborn.UILayoutSystem;
 using static BeaverBuddies.SingletonManager;
 
 namespace BeaverBuddies.Events
 {
+    /// <summary>
+    /// Timberborn's single-step command advances the local simulation directly,
+    /// bypassing the synchronized replay stream. Letting any multiplayer peer use
+    /// it would advance only that peer and guarantee a desync on the next tick.
+    /// </summary>
+    [HarmonyPatch(typeof(Ticker), nameof(Ticker.TickOnce))]
+    public static class MultiplayerTickOncePatcher
+    {
+        static bool Prefix()
+        {
+            EventIO eventIO = EventIO.Get();
+            if (eventIO is not ClientEventIO && eventIO is not ServerEventIO)
+            {
+                return true;
+            }
+
+            Plugin.LogWarning(
+                "Ignoring Tick Once while multiplayer synchronization is active.");
+            return false;
+        }
+    }
+
     [Serializable]
     public class SpeedSetEvent : ReplayEvent
     {

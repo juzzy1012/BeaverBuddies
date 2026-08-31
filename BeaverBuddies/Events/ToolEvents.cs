@@ -1,4 +1,5 @@
-﻿using HarmonyLib;
+﻿using BeaverBuddies.Fixes;
+using HarmonyLib;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -40,13 +41,23 @@ namespace BeaverBuddies.Events
         public override void Replay(IReplayContext context)
         {
             var buildingSpec = GetBuilding(context, prefabName);
+            if (buildingSpec == null)
+            {
+                // Skipping a placement would diverge the peers, so this stays
+                // fatal. Name it clearly rather than failing deep in the game.
+                throw new InvalidOperationException(
+                    $"Cannot place '{prefabName}': this build has no such building. " +
+                    "Both computers need the same mods, in the same versions.");
+            }
             var blockObjectSpec = buildingSpec.GetSpec<BlockObjectSpec>();
             var placer = context.GetSingleton<BlockObjectPlacerService>().GetMatchingPlacer(blockObjectSpec);
             Placement placement = new Placement(coordinates, orientation,
                 isFlipped ? FlipMode.Flipped : FlipMode.Unflipped);
             // Skip validation for district centers - the preview object interferes with nav mesh
             bool isDistrictCenter = prefabName != null && prefabName.StartsWith("DistrictCenter.");
-            if (!isDistrictCenter && !IsPlacementValid(context, placement, buildingSpec))
+            Plugin.Log($"[DistrictDiag] replaying {prefabName} at {coordinates} " +
+                $"(districtCenter={isDistrictCenter})");
+            if (!isDistrictCenter && !IsPlacementValid(context, placement, buildingSpec, prefabName))
             {
                 Plugin.LogWarning($"Invalid placement for {prefabName} at {coordinates}");
                 return;
@@ -73,7 +84,7 @@ namespace BeaverBuddies.Events
 
         // Note: This may not catch every possible invalid placement (e.g. if terrain height changes or something)
         // but I think it should catch the vast majority of cases due to double placement.
-        private static bool IsPlacementValid(IReplayContext context, Placement placement, BuildingSpec spec)
+        private static bool IsPlacementValid(IReplayContext context, Placement placement, BuildingSpec spec, string prefabName)
         {
             var templateInstantiator = context.GetSingleton<TemplateInstantiator>();
             var roots = UnityEngine.SceneManagement.SceneManager.GetActiveScene().GetRootGameObjects();
@@ -89,6 +100,12 @@ namespace BeaverBuddies.Events
             blockObject.MarkAsPreviewAndInitialize();
             blockObject.Reposition(placement);
             bool isValid = blockObject.IsValid();
+            // Diagnostics: the aggregate answer is not enough to tell whether the
+            // district validator ran on this path. Temporary; see
+            // DistrictPlacementDiagnostics.
+            DistrictPlacementDiagnostics.LogValidatorVerdicts(
+                "replay validate " + prefabName,
+                blockObject._blockObjectValidationService, blockObject);
             UnityEngine.Object.Destroy(gameObject);
             return isValid;
         }
@@ -259,12 +276,35 @@ namespace BeaverBuddies.Events
         public override void Replay(IReplayContext context)
         {
             var entityService = context.GetSingleton<EntityService>();
-            var blockObjects = blocks.Select(guid =>
+            var entityRegistry = context.GetSingleton<EntityRegistry>();
+            var blockObjects = new List<BlockObject>();
+            int missing = 0;
+            foreach (Guid guid in blocks)
             {
-                return context.GetSingleton<EntityRegistry>()
-                .GetEntity(guid)
-                .GetComponent<BlockObject>();
-            }).ToList();
+                // An entity can legitimately be gone by the time this replays.
+                // Marking is recorded while the player drags a selection, and a
+                // deconstruction ordered in that same window removes entities
+                // before the marking event reaches the front of the queue.
+                // Previously GetEntity returned null here and the immediate
+                // GetComponent threw, which killed the whole session.
+                // Both peers replay this against the same state, so they drop
+                // the same entries and stay consistent.
+                EntityComponent entity = entityRegistry.GetEntity(guid);
+                BlockObject blockObject = entity == null
+                    ? null
+                    : entity.GetComponent<BlockObject>();
+                if (blockObject == null)
+                {
+                    missing++;
+                    continue;
+                }
+                blockObjects.Add(blockObject);
+            }
+            if (missing > 0)
+            {
+                Plugin.LogWarning($"Skipped {missing} of {blocks.Count} marked block(s) " +
+                    "that no longer exist");
+            }
             if (markForDemolition)
             {
                 context.GetSingleton<DemolishableSelectionTool>().ActionCallback(blockObjects, start, end, false, false);
@@ -284,7 +324,14 @@ namespace BeaverBuddies.Events
         {
             return DoPrefix(() =>
             {
-                var ids = blockObjects.Select(obj => obj.GetComponent<EntityComponent>().EntityId);
+                // Same hazard as Replay, one step earlier: a block object without
+                // a registered EntityComponent would throw here and take down the
+                // recording side instead. It cannot be referenced remotely
+                // anyway, so drop it rather than crash.
+                var ids = blockObjects
+                    .Select(obj => obj == null ? null : obj.GetComponent<EntityComponent>())
+                    .Where(entity => entity != null)
+                    .Select(entity => entity.EntityId);
                 return new ClearResourcesMarkedEvent()
                 {
                     blocks = ids.ToList(),
@@ -423,7 +470,14 @@ namespace BeaverBuddies.Events
             {
                 return new BuildingUnlockedEvent()
                 {
-                    buildingName = buildingSpec.Blueprint.Name,
+                    // The template name, not the blueprint name. Replay resolves
+                    // this through BuildingService.GetBuildingTemplate, which only
+                    // accepts template names. The two match for vanilla buildings,
+                    // so a blueprint name worked until a mod named them apart:
+                    // the Ladder mod calls its blueprint "Ladder.Folktails" and its
+                    // template "Ladder", and the lookup threw and ended the session.
+                    buildingName = ReplayEvent.GetBuildingName(buildingSpec) ??
+                        buildingSpec.Blueprint.Name,
                 };
             });
         }

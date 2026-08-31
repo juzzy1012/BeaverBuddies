@@ -181,7 +181,7 @@ namespace BeaverBuddies.Events
                 else
                 {
                     context.GetSingleton<ClientConnectionService>()
-                    ?.ConnectOrShowFailureMessage();
+                    ?.ReconnectToCurrentSessionOrShowFailureMessage();
                 }
             };
 

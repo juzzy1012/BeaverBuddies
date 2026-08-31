@@ -7,29 +7,21 @@ internal static class Program
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
-    private static int Main()
+    private static int Main(string[] args)
     {
-        try
+        var tests = new List<TestCase>
         {
-            Run("concurrent initial-client handshake", TestConcurrentInitialClients);
-            Run("coordinated late join", TestCoordinatedLateJoin);
-            Run("atomic framing and protocol limits", TestFramingAndLimits);
-            Run("disconnect lifecycle", TestDisconnectLifecycle);
-            Run("transport fallback", TestTransportFallback);
-            Console.WriteLine("PASS: all TimberNet integration tests completed.");
-            return 0;
-        }
-        catch (Exception exception)
-        {
-            Console.Error.WriteLine($"FAIL: {exception}");
-            return 1;
-        }
-    }
-
-    private static void Run(string name, Action test)
-    {
-        test();
-        Console.WriteLine($"PASS: {name}");
+            TestCase.Sync("legacy", "concurrent initial-client handshake", _ => TestConcurrentInitialClients()),
+            TestCase.Sync("legacy", "coordinated late join", _ => TestCoordinatedLateJoin()),
+            TestCase.Sync("legacy", "atomic framing and protocol limits", _ => TestFramingAndLimits()),
+            TestCase.Sync("legacy", "disconnect lifecycle", _ => TestDisconnectLifecycle()),
+            TestCase.Sync("legacy", "transport fallback", _ => TestTransportFallback()),
+        };
+        tests.AddRange(CorePrimitiveTests.Cases());
+        tests.AddRange(ProtocolSafetyTests.Cases());
+        tests.AddRange(ListenerAndTcpTests.Cases());
+        tests.AddRange(SessionStateTests.Cases());
+        return TestRunner.Run(args, tests);
     }
 
     private static void TestConcurrentInitialClients()
@@ -47,10 +39,7 @@ internal static class Program
 
             Task<byte[]> ProvideMap()
             {
-                if (Interlocked.Increment(ref mapRequests) == 2)
-                {
-                    releaseMaps.TrySetResult(map);
-                }
+                Interlocked.Increment(ref mapRequests);
                 return releaseMaps.Task;
             }
 
@@ -64,9 +53,10 @@ internal static class Program
             firstClient = ConnectClient(port);
             secondClient = ConnectClient(port);
             WaitUntil(
-                () => Volatile.Read(ref mapRequests) == 2,
+                () => Volatile.Read(ref mapRequests) == 1 && server.ClientCount == 2,
                 () => server.Update(),
                 "both clients were not registered before map release");
+            releaseMaps.TrySetResult(map);
 
             WaitForMap(firstClient);
             WaitForMap(secondClient);
@@ -251,7 +241,8 @@ internal static class Program
             "failed reliable write must close the connection");
 
         byte[] oversizedMapHeader = BigEndianLength(TimberNetBase.MAX_MAP_SIZE + 1);
-        var invalidSocket = new ScriptedSocket(oversizedMapHeader);
+        var invalidSocket = new ScriptedSocket(
+            ServerHelloInput().Concat(oversizedMapHeader).ToArray());
         var invalidClient = new TimberClient(invalidSocket);
         string? disconnectReason = null;
         invalidClient.OnDisconnected += reason => disconnectReason = reason;
@@ -267,7 +258,10 @@ internal static class Program
         invalidClient.Close();
 
         byte[] map = TestMap();
-        var mapInput = BigEndianLength(map.Length).Concat(map).ToArray();
+        var mapInput = ServerHelloInput()
+            .Concat(BigEndianLength(map.Length))
+            .Concat(map)
+            .ToArray();
         var mapSocket = new ScriptedSocket(mapInput);
         var mapClient = new TimberClient(mapSocket);
         int announcedMapLength = 0;
@@ -283,7 +277,10 @@ internal static class Program
 
     private static void TestDisconnectLifecycle()
     {
-        var unexpectedSocket = new ScriptedSocket(Array.Empty<byte>());
+        // Complete compatibility negotiation, then simulate a peer disappearing
+        // before the first map header. That is an established-session disconnect,
+        // not an initial compatibility/connection error.
+        var unexpectedSocket = new ScriptedSocket(ServerHelloInput());
         var unexpectedClient = new TimberClient(unexpectedSocket);
         int unexpectedDisconnects = 0;
         unexpectedClient.OnDisconnected += _ => Interlocked.Increment(ref unexpectedDisconnects);
@@ -391,6 +388,14 @@ internal static class Program
             Array.Reverse(bytes);
         }
         return bytes;
+    }
+
+    private static byte[] ServerHelloInput()
+    {
+        byte[] payload = ProtocolCompatibility.Encode(
+            ProtocolCompatibility.CreateServerHello(
+                ProtocolCompatibility.LocalBuildFingerprint));
+        return BigEndianLength(payload.Length).Concat(payload).ToArray();
     }
 
     private static List<byte[]> ParseFrames(byte[] bytes)

@@ -15,8 +15,18 @@ concurrency:
 
 jobs:
   integration:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    name: ${{ matrix.os }} / ${{ matrix.configuration }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+        configuration:
+          - Debug
+          - Release
     steps:
       - name: Check out repository
         uses: actions/checkout@v7.0.1
@@ -27,11 +37,14 @@ jobs:
           dotnet-version: 8.0.x
 
       - name: Build transport and session tests
-        run: dotnet build TimberNet.IntegrationTests/TimberNet.IntegrationTests.csproj -c Release
-
-      - name: Stress transport and session tests
         shell: bash
-        run: |
-          for run in {1..10}; do
-            dotnet run --project TimberNet.IntegrationTests/TimberNet.IntegrationTests.csproj -c Release --no-build
-          done
+        run: >-
+          dotnet build TimberNet.IntegrationTests/TimberNet.IntegrationTests.csproj
+          -c "${{ matrix.configuration }}"
+
+      - name: Run deterministic randomized stress suite
+        shell: bash
+        run: >-
+          dotnet run --project TimberNet.IntegrationTests/TimberNet.IntegrationTests.csproj
+          -c "${{ matrix.configuration }}" --no-build --
+          --repeat 10 --timeout-seconds 30

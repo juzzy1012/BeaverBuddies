@@ -42,3 +42,19 @@ Building on Linux is similar to on Mac.
 2. Confirm that the mod files were copied to your Timberborn mods folder (e.g. `Documents/Timberborn/Mods/BeaverBuddies`.
 3. Launch Timberborn and select the BeaverBuddies mod on the mod selection screen.  
    There may be multiple BeaverBuddies mod entries. The one with a "folder" icon next to it is your local build, select it.
+
+### Automated multiplayer reliability suite
+
+The dependency-free TimberNet harness exercises protocol framing, compression,
+checkpoint integrity, client/server handshakes, ready barriers, reconnect state,
+map validation, packet buffering, listener fallback, TCP loopback, concurrency,
+timeouts, resource limits, and seeded fuzz cases.
+
+```bash
+dotnet run --project TimberNet.IntegrationTests/TimberNet.IntegrationTests.csproj -c Release -- --repeat 10
+```
+
+Every failure prints its reproducible seed. Use `--list` to see individual
+cases, `--filter <text>` to run one area, and `--seed <number>` to replay a
+specific randomized execution. Pull requests run the suite on Windows and
+Linux in Debug and Release; a longer randomized soak runs twice weekly.

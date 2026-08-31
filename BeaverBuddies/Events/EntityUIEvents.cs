@@ -501,6 +501,9 @@ namespace BeaverBuddies.Events
 
         public override void Replay(IReplayContext context)
         {
+            // Clear first, so a floodgate that no longer exists cannot strand
+            // its pending height and block later changes to the same value.
+            FloodgateSetHeightPatcher.OnHeightApplied(entityID, height);
             Floodgate floodgate = GetComponent<Floodgate>(context, entityID);
             if (!floodgate) return;
             floodgate.SetHeightAndSynchronize(height);
@@ -515,19 +518,67 @@ namespace BeaverBuddies.Events
     [HarmonyPatch(typeof(Floodgate), nameof(Floodgate.SetHeightAndSynchronize))]
     class FloodgateSetHeightPatcher
     {
+        // Dragging the height slider calls this every UI frame, but recording
+        // suppresses the local apply, so Floodgate.Height still reports the old
+        // value on the next frame and the guard below never matches. One drag
+        // therefore recorded the same change over and over - up to 14 identical
+        // events in a row in practice. Compare against the height already
+        // requested as well as the applied one.
+        private static readonly Dictionary<string, float> requestedHeights =
+            new Dictionary<string, float>();
+
+        public static void ClearRequestedHeights()
+        {
+            requestedHeights.Clear();
+        }
+
+        /// <summary>
+        /// Called when the recorded change replays, so Floodgate.Height becomes
+        /// authoritative again for this floodgate.
+        /// </summary>
+        public static void OnHeightApplied(string entityID, float height)
+        {
+            if (entityID == null) return;
+            if (requestedHeights.TryGetValue(entityID, out float requested) &&
+                requested == height)
+            {
+                requestedHeights.Remove(entityID);
+            }
+        }
+
         static bool Prefix(Floodgate __instance, float newHeight)
         {
             // Ignore if height is already new height
             if (__instance.Height == newHeight) return true;
 
-            return ReplayEvent.DoEntityPrefix(__instance, entityID =>
+            string entityID = ReplayEvent.GetEntityID(__instance);
+            if (entityID != null &&
+                requestedHeights.TryGetValue(entityID, out float requested) &&
+                requested == newHeight)
+            {
+                // Already recorded and waiting to replay. An entry only exists
+                // when recording suppressed the local apply, so suppress this
+                // duplicate the same way instead of applying it unreplicated.
+                return false;
+            }
+
+            bool useDefaultBehavior = ReplayEvent.DoEntityPrefix(__instance, id =>
             {
                 return new FloodgateHeightChangedEvent()
                 {
-                    entityID = entityID,
+                    entityID = id,
                     height = newHeight,
                 };
             });
+
+            // Only track when the change was recorded and the local apply was
+            // suppressed; otherwise Floodgate.Height updates immediately and the
+            // guard above is enough.
+            if (!useDefaultBehavior && entityID != null)
+            {
+                requestedHeights[entityID] = newHeight;
+            }
+            return useDefaultBehavior;
         }
     }
 

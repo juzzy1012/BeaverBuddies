@@ -1,0 +1,50 @@
+name: TimberNet scheduled soak
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 14 * * 1,4"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: timbernet-soak-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: ${{ matrix.os }} randomized soak
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+        seed:
+          - 20260809
+          - 1732050807
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v6.0.0
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build optimized test harness
+        shell: bash
+        run: >-
+          dotnet build TimberNet.IntegrationTests/TimberNet.IntegrationTests.csproj
+          -c Release
+
+      - name: Run long deterministic soak
+        shell: bash
+        run: >-
+          dotnet run --project TimberNet.IntegrationTests/TimberNet.IntegrationTests.csproj
+          -c Release --no-build --
+          --repeat 250 --seed ${{ matrix.seed }} --timeout-seconds 45

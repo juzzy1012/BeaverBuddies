@@ -4,7 +4,6 @@ using BeaverBuddies.Util;
 using Steamworks;
 using System;
 using System.IO;
-using System.IO.Compression;
 using Timberborn.CoreUI;
 using Timberborn.GameSaveRepositorySystem;
 using Timberborn.GameSceneLoading;
@@ -37,6 +36,7 @@ namespace BeaverBuddies.Connect
         private static long reconnectDeadlineTimestamp;
         private static long reconnectNextAttemptTimestamp;
         private static int reconnectAttempts;
+        private static bool reconnectMapBudgetApplied;
         private static long nextConnectionGeneration;
         private static long activeConnectionGeneration;
 
@@ -72,8 +72,9 @@ namespace BeaverBuddies.Connect
         public bool TryToConnect(CSteamID friendID)
         {
             Func<ISocketStream> socketFactory = () => new SteamSocket(friendID);
-            PrepareManualConnection(socketFactory);
-            return TryToConnect(socketFactory(), false);
+            ISocketStream socket = socketFactory();
+            long generation = PrepareManualConnection(socketFactory);
+            return TryToConnect(socket, false, generation);
         }
 
         public bool TryToConnect(string address)
@@ -102,12 +103,18 @@ namespace BeaverBuddies.Connect
             string finalAddress = address;
             int finalPort = port;
             Func<ISocketStream> socketFactory = () => new TCPClientWrapper(finalAddress, finalPort);
-            PrepareManualConnection(socketFactory);
-            return TryToConnect(socketFactory(), false);
+            ISocketStream socket = socketFactory();
+            long generation = PrepareManualConnection(socketFactory);
+            return TryToConnect(socket, false, generation);
         }
 
-        private static void PrepareManualConnection(Func<ISocketStream> socketFactory)
+        private static long PrepareManualConnection(Func<ISocketStream> socketFactory)
         {
+            if (socketFactory == null)
+            {
+                throw new ArgumentNullException(nameof(socketFactory));
+            }
+
             lock (ReconnectLock)
             {
                 activeConnectionGeneration = ++nextConnectionGeneration;
@@ -116,7 +123,24 @@ namespace BeaverBuddies.Connect
                 reconnectAttemptInProgress = false;
                 reconnectDisconnectCurrent = false;
                 reconnectAttempts = 0;
+                reconnectMapBudgetApplied = false;
+                return activeConnectionGeneration;
             }
+        }
+
+        public static void CancelPendingReconnect()
+        {
+            lock (ReconnectLock)
+            {
+                activeConnectionGeneration = ++nextConnectionGeneration;
+                reconnectSocketFactory = null;
+                reconnectActive = false;
+                reconnectAttemptInProgress = false;
+                reconnectDisconnectCurrent = false;
+                reconnectAttempts = 0;
+                reconnectMapBudgetApplied = false;
+            }
+            while (PendingErrors.TryDequeue(out _)) { }
         }
 
         private static long TimestampAfter(TimeSpan delay)
@@ -158,6 +182,7 @@ namespace BeaverBuddies.Connect
                 {
                     reconnectDeadlineTimestamp = TimestampAfter(ReconnectTimeout);
                     reconnectAttempts = 0;
+                    reconnectMapBudgetApplied = false;
                     Plugin.Log("Session is reloading; reconnecting automatically");
                 }
                 reconnectActive = true;
@@ -178,6 +203,7 @@ namespace BeaverBuddies.Connect
                 reconnectAttemptInProgress = false;
                 reconnectDisconnectCurrent = false;
                 reconnectAttempts = 0;
+                reconnectMapBudgetApplied = false;
                 return true;
             }
         }
@@ -195,10 +221,16 @@ namespace BeaverBuddies.Connect
 
             lock (ReconnectLock)
             {
-                if (!reconnectActive || generation != activeConnectionGeneration)
+                if (!reconnectActive || generation != activeConnectionGeneration ||
+                    reconnectMapBudgetApplied)
                 {
                     return;
                 }
+
+                // Apply a transfer budget only once for the whole coordinated
+                // reconnect. Repeated header/drop attempts must not keep moving
+                // the supposedly finite session deadline forever.
+                reconnectMapBudgetApplied = true;
 
                 long extendedDeadline = TimestampAfter(transferBudget);
                 if (extendedDeadline > reconnectDeadlineTimestamp)
@@ -208,20 +240,49 @@ namespace BeaverBuddies.Connect
             }
         }
 
-        private bool TryToConnect(ISocketStream socket, bool automatic)
+        private bool TryToConnect(ISocketStream socket, bool automatic, long generation)
         {
+            if (socket == null)
+            {
+                throw new ArgumentNullException(nameof(socket));
+            }
+
             Plugin.Log("Connecting client");
-            long generation;
+            bool isCurrent;
             lock (ReconnectLock)
             {
-                generation = ++nextConnectionGeneration;
-                activeConnectionGeneration = generation;
+                isCurrent = generation == activeConnectionGeneration;
+            }
+            if (!isCurrent)
+            {
+                Plugin.Log("Discarding a connection superseded before it could start");
+                socket.Close();
+                return false;
             }
 
             ClientEventIO newClient = ClientEventIO.Create(socket,
                 mapBytes => LoadMap(mapBytes, generation), error =>
             {
-                if (automatic || error == TimberNetBase.SESSION_RESTART_REQUIRED)
+                if (ProtocolCompatibility.IsCompatibilityFailure(error))
+                {
+                    lock (ReconnectLock)
+                    {
+                        if (generation != activeConnectionGeneration)
+                        {
+                            return;
+                        }
+                        reconnectActive = false;
+                        reconnectAttemptInProgress = false;
+                        reconnectDisconnectCurrent = false;
+                    }
+                    PendingErrors.Enqueue(new PendingConnectionError
+                    {
+                        Generation = generation,
+                        ReasonKey = "BeaverBuddies.JoinCoopGame.Error.CouldNotConnect",
+                        Details = error,
+                    });
+                }
+                else if (automatic || error == TimberNetBase.SESSION_RESTART_REQUIRED)
                 {
                     RequestSessionReconnect(generation, automatic);
                 }
@@ -238,16 +299,65 @@ namespace BeaverBuddies.Connect
                 reason => RequestSessionReconnect(generation, true),
                 mapLength => ExtendReconnectForMap(generation, mapLength));
 
-            client = newClient;
-            
-            if (client == null)
+            if (newClient == null)
             {
                 Plugin.Log("Client creation failed.");
                 return false;
             }
 
+            lock (ReconnectLock)
+            {
+                isCurrent = generation == activeConnectionGeneration;
+            }
+            if (!isCurrent)
+            {
+                Plugin.Log("Closing a connection superseded while it was starting");
+                newClient.Close();
+                return false;
+            }
+
+            client = newClient;
             EventIO.Set(client);
             return true;
+        }
+
+        /// <summary>
+        /// Reconnects to the transport target used for the current multiplayer
+        /// session. Unlike the normal join action, this never falls back to the
+        /// configured TCP address when the session was joined through Steam.
+        /// </summary>
+        public void ReconnectToCurrentSessionOrShowFailureMessage()
+        {
+            bool hasReconnectTarget;
+            lock (ReconnectLock)
+            {
+                hasReconnectTarget = reconnectSocketFactory != null;
+                if (hasReconnectTarget)
+                {
+                    // Invalidate callbacks from the disconnected ClientEventIO,
+                    // then hand recovery to the same finite retry loop used for
+                    // coordinated reloads. The retained factory preserves whether
+                    // this session was joined through Steam or TCP.
+                    activeConnectionGeneration = ++nextConnectionGeneration;
+                    reconnectActive = true;
+                    reconnectAttemptInProgress = false;
+                    reconnectDisconnectCurrent = true;
+                    reconnectDeadlineTimestamp = TimestampAfter(ReconnectTimeout);
+                    reconnectNextAttemptTimestamp = Stopwatch.GetTimestamp();
+                    reconnectAttempts = 0;
+                    reconnectMapBudgetApplied = false;
+                }
+            }
+
+            if (!hasReconnectTarget)
+            {
+                Plugin.LogWarning("Cannot reconnect because no session target is available");
+                ShowError("BeaverBuddies.JoinCoopGame.Error.CouldNotConnect",
+                    "No previous multiplayer connection target is available.");
+                return;
+            }
+
+            Plugin.Log("Retrying the current session target until the host finishes reloading");
         }
 
         public void ConnectOrShowFailureMessage()
@@ -319,34 +429,6 @@ namespace BeaverBuddies.Connect
                 .Show();
         }
 
-        private static bool IsValidMap(byte[] mapBytes)
-        {
-            // Timberborn saves are ZIP archives. Reject connection/control data
-            // before handing it to the asynchronous game loader, where a bad
-            // archive would otherwise crash with an EOCD exception.
-            if (mapBytes == null || mapBytes.Length < 4 ||
-                mapBytes[0] != 0x50 || mapBytes[1] != 0x4B ||
-                mapBytes[2] != 0x03 || mapBytes[3] != 0x04)
-            {
-                return false;
-            }
-
-            try
-            {
-                using (var stream = new MemoryStream(mapBytes, writable: false))
-                using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
-                {
-                    // Opening the archive validates its central directory, which
-                    // catches truncated payloads that still have the PK prefix.
-                    return archive.Entries.Count > 0;
-                }
-            }
-            catch (InvalidDataException)
-            {
-                return false;
-            }
-        }
-
         private void LoadMap(byte[] mapBytes, long generation)
         {
             if (!FinishSessionReconnect(generation))
@@ -355,20 +437,17 @@ namespace BeaverBuddies.Connect
                 return;
             }
 
-            if (!IsValidMap(mapBytes))
+            MapArchiveValidationResult validation =
+                MapArchiveValidator.Validate(mapBytes);
+            if (!validation.IsValid)
             {
                 Plugin.LogError($"Received invalid map data ({mapBytes?.Length ?? 0} bytes); " +
-                    "the host likely disconnected. Aborting load instead of crashing.");
+                    $"{validation.Message} Aborting load instead of crashing.");
                 ShowError(null);
                 EventIO.Reset();
                 client = null;
                 return;
             }
-
-            // Clean up our current co-op state before loading,
-            // so we don't, for example, end up ticking the client before
-            // it's actually loaded.
-            SingletonManager.Reset();
 
             try
             {
@@ -380,6 +459,11 @@ namespace BeaverBuddies.Connect
                 {
                     stream.Write(mapBytes);
                 }
+
+                // Only tear down the current scene after validation and durable
+                // save staging have succeeded. Disk or permission failures must
+                // leave the current scene intact.
+                SingletonManager.Reset();
 
                 // Set the RNG seed before loading the map. The server does the same.
                 DeterminismService.InitGameStartState(mapBytes);
@@ -417,6 +501,7 @@ namespace BeaverBuddies.Connect
             client?.Update();
 
             Func<ISocketStream> socketFactory = null;
+            long reconnectGeneration = 0;
             bool disconnectCurrent = false;
             bool timedOut = false;
             lock (ReconnectLock)
@@ -442,6 +527,7 @@ namespace BeaverBuddies.Connect
                     {
                         socketFactory = reconnectSocketFactory;
                         reconnectAttemptInProgress = true;
+                        reconnectGeneration = activeConnectionGeneration;
                     }
                 }
             }
@@ -467,22 +553,59 @@ namespace BeaverBuddies.Connect
             }
 
             bool connected = false;
+            ISocketStream socket = null;
+            long attemptOwnerGeneration = reconnectGeneration;
             try
             {
-                connected = TryToConnect(socketFactory(), true);
+                socket = socketFactory();
+                long connectionGeneration;
+                lock (ReconnectLock)
+                {
+                    // Do not let a delayed automatic attempt replace a newer
+                    // manual connection or a target cleared during shutdown.
+                    if (!reconnectActive || !reconnectAttemptInProgress ||
+                        reconnectGeneration != activeConnectionGeneration ||
+                        !ReferenceEquals(socketFactory, reconnectSocketFactory))
+                    {
+                        connectionGeneration = 0;
+                    }
+                    else
+                    {
+                        activeConnectionGeneration = ++nextConnectionGeneration;
+                        connectionGeneration = activeConnectionGeneration;
+                        attemptOwnerGeneration = connectionGeneration;
+                    }
+                }
+
+                if (connectionGeneration == 0)
+                {
+                    Plugin.Log("Discarding a superseded automatic reconnect attempt");
+                    socket.Close();
+                    socket = null;
+                }
+                else
+                {
+                    connected = TryToConnect(socket, true, connectionGeneration);
+                }
             }
             catch (Exception exception)
             {
+                socket?.Close();
                 Plugin.LogError($"Automatic reconnect failed: {exception}");
             }
             finally
             {
                 lock (ReconnectLock)
                 {
-                    reconnectAttemptInProgress = false;
-                    if (!connected && reconnectActive)
+                    // A newer connection request owns the state now; a delayed
+                    // completion from this attempt must not alter its retry loop.
+                    if (attemptOwnerGeneration == activeConnectionGeneration)
                     {
-                        ScheduleReconnectLocked(true);
+                        reconnectAttemptInProgress = false;
+                        if (!connected && reconnectActive)
+                        {
+                            ScheduleReconnectLocked(true);
+                        }
                     }
                 }
             }
